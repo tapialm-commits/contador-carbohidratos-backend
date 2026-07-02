@@ -127,6 +127,11 @@ app.post('/api/guardar-ratio', verificarToken, async (req, res) => {
     }
 });
 
+// Pequeña pausa (usada entre reintentos cuando Gemini está saturado)
+function esperar(milisegundos) {
+    return new Promise((resolve) => setTimeout(resolve, milisegundos));
+}
+
 app.post('/api/preguntar-ia', async (req, res) => {
     const alimento = (req.body.alimento || '').trim();
 
@@ -139,39 +144,61 @@ app.post('/api/preguntar-ia', async (req, res) => {
         return res.status(500).json({ error: 'El servidor no tiene configurada la API Key.' });
     }
 
-    try {
-        const promptOculto = `Eres un asistente experto en nutrición para diabéticos. El usuario te preguntará por un alimento. Responde en una sola oración muy breve dando un estimado de carbohidratos en gramos para una porción estándar. Alimento: ${alimento}`;
+    const promptOculto = `Eres un asistente experto en nutrición para diabéticos. El usuario te preguntará por un alimento. Responde en una sola oración muy breve dando un estimado de carbohidratos en gramos para una porción estándar. Alimento: ${alimento}`;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key=${API_KEY}`;
 
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key=${API_KEY}`;
+    const MAXIMO_INTENTOS = 3;
+    let ultimoError = null;
 
-        const respuestaGoogle = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                contents: [{ parts: [{ text: promptOculto }] }]
-            })
-        });
+    for (let intento = 1; intento <= MAXIMO_INTENTOS; intento++) {
+        try {
+            const respuestaGoogle = await fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    contents: [{ parts: [{ text: promptOculto }] }]
+                })
+            });
 
-        const datos = await respuestaGoogle.json();
+            const datos = await respuestaGoogle.json();
 
-        if (datos.error) {
-            console.error('Error devuelto por Gemini:', datos.error);
-            return res.status(502).json({ error: datos.error.message || 'Error al consultar la IA.' });
+            // "503" o mensajes de "sobrecargado / high demand" -> vale la pena reintentar.
+            // Otros errores (ej. API Key inválida) no se arreglan reintentando, se responde de una vez.
+            const pareceSobrecarga = datos.error && (
+                respuestaGoogle.status === 503 ||
+                /overloaded|high demand|unavailable/i.test(datos.error.message || '')
+            );
+
+            if (datos.error) {
+                console.error(`Intento ${intento}: error de Gemini:`, datos.error.message);
+                ultimoError = datos.error.message || 'Error al consultar la IA.';
+
+                if (pareceSobrecarga && intento < MAXIMO_INTENTOS) {
+                    await esperar(intento * 1000); // espera 1s, luego 2s, antes de reintentar
+                    continue;
+                }
+                return res.status(502).json({ error: ultimoError, sobrecargado: pareceSobrecarga });
+            }
+
+            const texto = datos?.candidates?.[0]?.content?.parts?.[0]?.text;
+
+            if (!texto) {
+                console.error('Respuesta inesperada de Gemini:', JSON.stringify(datos));
+                return res.status(502).json({ error: 'La IA no devolvió una respuesta válida (puede haber sido bloqueada por seguridad).' });
+            }
+
+            return res.json({ respuesta: texto.trim() });
+
+        } catch (error) {
+            console.error(`Intento ${intento}: error interno al contactar a Gemini:`, error);
+            ultimoError = 'Error interno del servidor al conectar con la IA.';
+            if (intento < MAXIMO_INTENTOS) {
+                await esperar(intento * 1000);
+            }
         }
-
-        const texto = datos?.candidates?.[0]?.content?.parts?.[0]?.text;
-
-        if (!texto) {
-            console.error('Respuesta inesperada de Gemini:', JSON.stringify(datos));
-            return res.status(502).json({ error: 'La IA no devolvió una respuesta válida (puede haber sido bloqueada por seguridad).' });
-        }
-
-        res.json({ respuesta: texto.trim() });
-
-    } catch (error) {
-        console.error('Error interno al contactar a Gemini:', error);
-        res.status(500).json({ error: 'Error interno del servidor al conectar con la IA.' });
     }
+
+    res.status(500).json({ error: ultimoError, sobrecargado: true });
 });
 
 app.listen(PORT, () => {
