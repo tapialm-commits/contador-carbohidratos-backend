@@ -1,19 +1,130 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
+const mongoose = require('mongoose');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const Usuario = require('./Usuario');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.GEMINI_API_KEY;
+const JWT_SECRET = process.env.JWT_SECRET;
+const MONGODB_URI = process.env.MONGODB_URI;
 
 // Permite que tu frontend (en otro dominio) le hable a este backend.
 // En producción, cambia el "*" por la URL exacta de tu frontend para más seguridad.
 app.use(cors());
 app.use(express.json());
 
+// Conexión a la base de datos
+if (MONGODB_URI) {
+    mongoose.connect(MONGODB_URI)
+        .then(() => console.log('Conectado a MongoDB correctamente.'))
+        .catch((error) => console.error('Error al conectar a MongoDB:', error.message));
+} else {
+    console.warn('⚠️  MONGODB_URI no está configurada. El login y registro no van a funcionar hasta que la agregues.');
+}
+
 // Ruta de salud, útil para verificar que el servidor está vivo (ej. en Render/Railway)
 app.get('/', (req, res) => {
     res.json({ estado: 'ok', mensaje: 'Servidor del Contador de Carbohidratos funcionando.' });
+});
+
+// ---> REGISTRO DE USUARIO NUEVO <---
+app.post('/api/registro', async (req, res) => {
+    const usuario = (req.body.usuario || '').trim().toLowerCase();
+    const contrasena = req.body.contrasena || '';
+
+    if (!MONGODB_URI) {
+        return res.status(500).json({ error: 'La base de datos no está configurada en el servidor.' });
+    }
+    if (usuario.length < 3) {
+        return res.status(400).json({ error: 'El nombre de usuario debe tener al menos 3 caracteres.' });
+    }
+    if (contrasena.length < 6) {
+        return res.status(400).json({ error: 'La contraseña debe tener al menos 6 caracteres.' });
+    }
+
+    try {
+        const existente = await Usuario.findOne({ usuario });
+        if (existente) {
+            return res.status(409).json({ error: 'Ese nombre de usuario ya está en uso.' });
+        }
+
+        // Nunca se guarda la contraseña real, solo su "hash" (una versión cifrada e irreversible)
+        const contrasenaHash = await bcrypt.hash(contrasena, 10);
+        const nuevoUsuario = await Usuario.create({ usuario, contrasenaHash });
+
+        const token = jwt.sign({ id: nuevoUsuario._id, usuario: nuevoUsuario.usuario }, JWT_SECRET, { expiresIn: '30d' });
+        res.status(201).json({ token, usuario: nuevoUsuario.usuario, ratio: nuevoUsuario.ratio });
+
+    } catch (error) {
+        console.error('Error al registrar usuario:', error);
+        res.status(500).json({ error: 'Error interno al crear la cuenta.' });
+    }
+});
+
+// ---> INICIO DE SESIÓN <---
+app.post('/api/login', async (req, res) => {
+    const usuario = (req.body.usuario || '').trim().toLowerCase();
+    const contrasena = req.body.contrasena || '';
+
+    if (!MONGODB_URI) {
+        return res.status(500).json({ error: 'La base de datos no está configurada en el servidor.' });
+    }
+
+    try {
+        const usuarioEncontrado = await Usuario.findOne({ usuario });
+        if (!usuarioEncontrado) {
+            return res.status(401).json({ error: 'Usuario o contraseña incorrectos.' });
+        }
+
+        const coincide = await bcrypt.compare(contrasena, usuarioEncontrado.contrasenaHash);
+        if (!coincide) {
+            return res.status(401).json({ error: 'Usuario o contraseña incorrectos.' });
+        }
+
+        const token = jwt.sign({ id: usuarioEncontrado._id, usuario: usuarioEncontrado.usuario }, JWT_SECRET, { expiresIn: '30d' });
+        res.json({ token, usuario: usuarioEncontrado.usuario, ratio: usuarioEncontrado.ratio });
+
+    } catch (error) {
+        console.error('Error al iniciar sesión:', error);
+        res.status(500).json({ error: 'Error interno al iniciar sesión.' });
+    }
+});
+
+// Middleware que verifica el token (protege rutas que requieren estar logueado)
+function verificarToken(req, res, next) {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.replace('Bearer ', '');
+
+    if (!token) {
+        return res.status(401).json({ error: 'No has iniciado sesión.' });
+    }
+
+    try {
+        req.usuarioActual = jwt.verify(token, JWT_SECRET);
+        next();
+    } catch (error) {
+        return res.status(401).json({ error: 'Tu sesión expiró, inicia sesión de nuevo.' });
+    }
+}
+
+// ---> GUARDAR EL RATIO DEL USUARIO (para que lo recuerde la próxima vez) <---
+app.post('/api/guardar-ratio', verificarToken, async (req, res) => {
+    const ratio = parseFloat(req.body.ratio);
+    if (isNaN(ratio) || ratio <= 0) {
+        return res.status(400).json({ error: 'Ratio inválido.' });
+    }
+
+    try {
+        await Usuario.findByIdAndUpdate(req.usuarioActual.id, { ratio });
+        res.json({ estado: 'ok' });
+    } catch (error) {
+        console.error('Error al guardar ratio:', error);
+        res.status(500).json({ error: 'No se pudo guardar el ratio.' });
+    }
 });
 
 app.post('/api/preguntar-ia', async (req, res) => {
