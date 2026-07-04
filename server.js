@@ -57,7 +57,7 @@ app.post('/api/registro', async (req, res) => {
         const nuevoUsuario = await Usuario.create({ usuario, contrasenaHash });
 
         const token = jwt.sign({ id: nuevoUsuario._id, usuario: nuevoUsuario.usuario }, JWT_SECRET, { expiresIn: '30d' });
-        res.status(201).json({ token, usuario: nuevoUsuario.usuario, ratio: nuevoUsuario.ratio });
+        res.status(201).json({ token, usuario: nuevoUsuario.usuario, ratio: nuevoUsuario.ratio, alimentosPersonalizados: nuevoUsuario.alimentosPersonalizados });
 
     } catch (error) {
         console.error('Error al registrar usuario:', error);
@@ -86,7 +86,7 @@ app.post('/api/login', async (req, res) => {
         }
 
         const token = jwt.sign({ id: usuarioEncontrado._id, usuario: usuarioEncontrado.usuario }, JWT_SECRET, { expiresIn: '30d' });
-        res.json({ token, usuario: usuarioEncontrado.usuario, ratio: usuarioEncontrado.ratio });
+        res.json({ token, usuario: usuarioEncontrado.usuario, ratio: usuarioEncontrado.ratio, alimentosPersonalizados: usuarioEncontrado.alimentosPersonalizados });
 
     } catch (error) {
         console.error('Error al iniciar sesión:', error);
@@ -127,7 +127,46 @@ app.post('/api/guardar-ratio', verificarToken, async (req, res) => {
     }
 });
 
-// Pequeña pausa (usada entre reintentos cuando Gemini está saturado)
+// ---> OBTENER EL PERFIL COMPLETO (usado cuando ya había una sesión guardada en el dispositivo) <---
+app.get('/api/perfil', verificarToken, async (req, res) => {
+    try {
+        const usuarioActual = await Usuario.findById(req.usuarioActual.id);
+        if (!usuarioActual) {
+            return res.status(404).json({ error: 'Usuario no encontrado.' });
+        }
+        res.json({
+            usuario: usuarioActual.usuario,
+            ratio: usuarioActual.ratio,
+            alimentosPersonalizados: usuarioActual.alimentosPersonalizados
+        });
+    } catch (error) {
+        console.error('Error al obtener perfil:', error);
+        res.status(500).json({ error: 'No se pudo cargar tu perfil.' });
+    }
+});
+
+// ---> GUARDAR UN ALIMENTO NUEVO EN EL CATÁLOGO PERSONAL DEL USUARIO <---
+app.post('/api/guardar-alimento', verificarToken, async (req, res) => {
+    const nombre = (req.body.nombre || '').trim();
+    const carbohidratos = parseFloat(req.body.carbohidratos);
+    const categoria = (req.body.categoria || '').trim();
+
+    if (!nombre || isNaN(carbohidratos) || carbohidratos < 0 || !categoria) {
+        return res.status(400).json({ error: 'Datos del alimento inválidos.' });
+    }
+
+    try {
+        const usuarioActualizado = await Usuario.findByIdAndUpdate(
+            req.usuarioActual.id,
+            { $push: { alimentosPersonalizados: { nombre, carbohidratos, categoria } } },
+            { new: true }
+        );
+        res.json({ estado: 'ok', alimentosPersonalizados: usuarioActualizado.alimentosPersonalizados });
+    } catch (error) {
+        console.error('Error al guardar alimento:', error);
+        res.status(500).json({ error: 'No se pudo guardar el alimento.' });
+    }
+});
 function esperar(milisegundos) {
     return new Promise((resolve) => setTimeout(resolve, milisegundos));
 }

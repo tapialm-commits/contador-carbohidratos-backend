@@ -18,6 +18,17 @@ const esquemaUsuario = new mongoose.Schema({
         type: Number,
         default: 8
     },
+    alimentosPersonalizados: {
+        // Los alimentos que el usuario agrega con "+ Crear Alimento" se guardan aquí para siempre
+        type: [
+            {
+                nombre: { type: String, required: true },
+                carbohidratos: { type: Number, required: true },
+                categoria: { type: String, required: true }
+            }
+        ],
+        default: []
+    },
     fechaCreacion: {
         type: Date,
         default: Date.now
